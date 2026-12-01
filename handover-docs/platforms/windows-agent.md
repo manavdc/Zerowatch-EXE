@@ -33,8 +33,8 @@ flowchart TD
     end
 
     subgraph REMOTE_SYNC["ZeroWatch Cloud Backend"]
-        BACKEND["ZeroWatch REST API (:5000 / HTTPS)"]
-        OTA["DEV-OTA Release Server (GitHub / CDN)"]
+        BACKEND["ZeroWatch REST API (HTTPS)"]
+        OTA["OTA Releases (GitHub Releases / DEV-OTA)"]
     end
 
     GUI -.->|Spawn Daemon| DAEMON
@@ -47,7 +47,7 @@ flowchart TD
 
     DAEMON ==>|POST /api/agent/sync/full| BACKEND
     DAEMON ==>|POST /api/agent/sync/delta| BACKEND
-    DAEMON ==>|GET /api/agent/update/check| OTA
+    DAEMON ==>|GET release-manifest.json| OTA
 ```
 
 ---
@@ -56,15 +56,15 @@ flowchart TD
 
 | Subsystem | File Path | Description |
 | :--- | :--- | :--- |
-| **Main Orchestrator** | `sentinel_agent.py` | Command Center UI (Tkinter), CLI dispatcher (`--daemon`, `--sync`, `--enroll-silent`, `--watchdog`), and lifecycle loop. |
+| **Main Orchestrator** | `sentinel_agent.py` | Command Center UI (Tkinter), CLI dispatcher (`--daemon`, `--sync`, `--watchdog`), and lifecycle loop. |
 | **Windows Platform Entry** | `windows/platform.py` | Platform abstraction implementing initialization, permission elevation, and platform hooks. |
 | **Layer 0 Registry Scanner** | `windows/scanner/layer0_registry.py` | Enumerates 64-bit and 32-bit uninstall keys (`HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall` and `HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`). |
 | **Layer 1 Path Walker** | `windows/scanner/layer1_paths.py` | Discovers portable applications and developer tools in `Program Files`, `Program Files (x86)`, `%APPDATA%`, and `%LOCALAPPDATA%`. |
 | **Binary Inspector** | `windows/scanner/binary_inspector.py` | Extracts PE header metadata, company names, product versions via `VS_FIXEDFILEINFO`, and validates Authenticode signatures. |
 | **Hardware Collector** | `windows/hardware/hardware_collector.py`<br/>`windows/hardware/fingerprint.py` | Gathers Motherboard UUID, CPU ID, MAC addresses, and `MachineGuid` from `HKLM\SOFTWARE\Microsoft\Cryptography`. |
-| **DPAPI Credential Storage** | `windows/crypto/dpapi_backend.py`<br/>`windows/crypto/secure_store.py` | Encrypts device tokens and API secrets with `win32crypt.CryptProtectData`, tying decryption strictly to the current Windows user and machine. |
+| **DPAPI Credential Storage** | `windows/crypto/dpapi_store.py`<br/>`windows/crypto/secure_store.py` | Encrypts device tokens and API secrets with `win32crypt.CryptProtectData`, tying decryption strictly to the current Windows user and machine. |
 | **Persistence Manager** | `windows/persistence/startup_manager.py` | Configures auto-start via Registry Run (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) or Windows Service (`sc.exe`). |
-| **OTA Updater Engine** | `common/ota/updater.py` | Downloads new agent binaries, verifies SHA-256 and Ed25519 digital signatures, and performs atomic binary swap via `.new` file renaming. |
+| **OTA Updater Engine** | `common/updater.py`<br/>`common/os_replacer.py` | Downloads new agent binaries, verifies TUF-inspired manifest + SHA-256 + Ed25519 digital signatures, and performs atomic binary swap via `.new`/`.bak` renaming. |
 
 ---
 

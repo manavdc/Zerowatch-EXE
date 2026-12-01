@@ -22,8 +22,8 @@ It runs in two modes:
 A detached **watchdog** process guards against termination, and a
 password CLI is spawned if a kill attempt is detected.
 
-The agent communicates with a local server (default `http://localhost:3001`)
-using JSON over HTTP. All device‑specific requests require a JWT that is
+The agent communicates with the ZeroWatch backend (production `https://zerowatch.deepcytes.io`, or local dev `http://localhost:3000` / `http://localhost:3001`)
+using JSON over HTTPS/HTTP. All device‑specific requests require a JWT that is
 stored encrypted by DPAPI in `zerowatch_token.dat` beside the
 executable.
 
@@ -32,15 +32,19 @@ executable.
 ## 2. Files & Structure
 
 ```
-endpoint_agent/
-├── sentinel_agent.py   # Main agent implementation
-├── agent.py            # Legacy/prototype script
-├── build_agent.bat     # Nuitka build pipeline (not covered here)
-└── build/              # Temporary build output
+Endpoint-Agent/
+├── sentinel_agent.py        # Windows entry point & GUI/daemon orchestrator
+├── sentinel_agent_linux.py  # Linux entry point
+├── sentinel_agent_macos.py  # macOS entry point (on hold)
+├── common/                  # Shared OTA updater, OS replacer, cert pinning, scanner interfaces
+├── windows/                 # Windows Registry/PE scanner, DPAPI store, persistence, watchdog
+├── linux/                   # Linux package/inotify scanner, keyring store, systemd persistence
+├── macos/                   # macOS Mach-O scanner, Keychain store, launchd persistence
+├── scanner/                 # Cross-platform scan orchestrator
+└── agent.py                 # Legacy/prototype script
 ```
 
-The bulk of the logic lives in `sentinel_agent.py`; the remainder of
-this document focuses on that file.
+The remainder of this document focuses on the Windows orchestrator in `sentinel_agent.py`.
 
 ---
 

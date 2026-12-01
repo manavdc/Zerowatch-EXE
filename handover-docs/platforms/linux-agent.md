@@ -16,7 +16,7 @@ It runs natively as a **systemd service** or unprivileged daemon process, commun
 flowchart TD
     subgraph PROCESS_LAYER["Execution & Supervision"]
         CLI["CLI / Interactive Entry (sentinel_agent_linux.py)"]
-        SYSTEMD["systemd Service Unit<br/>/etc/systemd/system/sentinel-agent.service"]
+        SYSTEMD["systemd Service Unit<br/>/etc/systemd/system/zerowatch-agent.service"]
         WATCHDOG["In-Process Health Watchdog Thread"]
     end
 
@@ -28,8 +28,8 @@ flowchart TD
     end
 
     subgraph CLOUD_SYNC["ZeroWatch Backend"]
-        BACKEND["ZeroWatch REST API (:5000 / HTTPS)"]
-        OTA["DEV-OTA Release Channel"]
+        BACKEND["ZeroWatch REST API (HTTPS)"]
+        OTA["OTA Release Channel (GitHub Releases / DEV-OTA)"]
     end
 
     SYSTEMD --> CLI
@@ -41,7 +41,7 @@ flowchart TD
 
     CLI ==>|POST /api/agent/sync/full| BACKEND
     CLI ==>|POST /api/agent/sync/delta| BACKEND
-    CLI ==>|GET /api/agent/update/check| OTA
+    CLI ==>|GET release-manifest.json| OTA
 ```
 
 ---
@@ -56,8 +56,8 @@ flowchart TD
 | **Dynamic File Watcher** | `linux/scanner/file_watcher.py` | Uses Linux `inotify` subsystem via `select`/`epoll` to track added or updated binary executables in real time. |
 | **Hardware Collector** | `linux/hardware/hardware_collector.py`<br/>`linux/hardware/fingerprint.py` | Extracts `/etc/machine-id`, `/sys/class/dmi/id/product_uuid`, CPU flags from `/proc/cpuinfo`, and NIC MAC addresses. |
 | **Secure Key Store** | `linux/crypto/secure_store.py` | Encrypts device JWT tokens using the Linux Secret Service API (via DBus / `libsecret`) with local AES-256 fallback. |
-| **Persistence Manager** | `linux/persistence/startup_manager.py` | Generates, installs, and enables systemd service files (`sentinel-agent.service`). |
-| **OTA Updater Engine** | `common/ota/updater.py` | Verifies and applies Linux ELF binary updates, restores executable permissions (`chmod +x`), and triggers systemd reload. |
+| **Persistence Manager** | `linux/persistence/startup_manager.py` | Generates, installs, and enables systemd service files (`zerowatch-agent.service`). |
+| **OTA Updater Engine** | `common/updater.py`<br/>`common/os_replacer.py` | Verifies and applies Linux ELF binary updates, restores executable permissions (`chmod 755`), and triggers systemd restart. |
 
 ---
 

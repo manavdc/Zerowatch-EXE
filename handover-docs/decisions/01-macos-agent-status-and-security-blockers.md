@@ -46,7 +46,7 @@ flowchart TD
 
 ### 2.4 Background Daemon Persistence & LaunchDaemons vs. LaunchAgents
 - On macOS, background services cannot simply fork and detach into the background. The OS requires declarative plist configuration files managed by `launchd`:
-  - **LaunchDaemons** (`/Library/LaunchDaemons/com.deepcytes.sentinel.plist`): Run as `root` in the system context before login. Requires root privileges to write into `/Library/LaunchDaemons` and execute `launchctl load`.
+  - **LaunchDaemons** (`/Library/LaunchDaemons/io.deepcytes.zerowatch.agent.plist`): Run as `root` in the system context before login. Requires root privileges to write into `/Library/LaunchDaemons` and execute `launchctl load`.
   - **LaunchAgents** (`/Library/LaunchAgents/`): Run in the context of the logged-in user.
 - Without an Apple-signed PKG installer that carries an approved installer certificate (`Developer ID Installer`), standard enterprise software distribution tools (JAMF, Kandji, Microsoft Intune) will reject package deployment.
 
@@ -65,7 +65,7 @@ The macOS subsystem in `SentinelAgent/Zerowatch-EXE/macos/` is **fully architect
 | **Main macOS Entry** | `sentinel_agent_macos.py` | Complete | CLI flags, interactive menu, daemon dispatcher, ZeroWatch REST client integration. |
 | **Secure Key Storage** | `macos/crypto/keychain_backend.py`<br/>`macos/crypto/security_framework_backend.py` | Complete | Integrates with macOS Keychain Services via `ctypes` bindings to `Security.framework` for encrypted JWT storage. |
 | **Hardware Fingerprint** | `macos/hardware/fingerprint.py`<br/>`macos/hardware/hardware_collector.py` | Complete | Extracts Hardware UUID (`IOPlatformUUID` via `ioreg`), CPU architecture (`sysctl hw.model`), MAC addresses, and OS build numbers. |
-| **Startup Persistence** | `macos/persistence/startup_manager.py` | Complete | Generates and manages `com.deepcytes.sentinel.plist` for `launchd` registration. |
+| **Startup Persistence** | `macos/persistence/startup_manager.py` | Complete | Generates and manages `io.deepcytes.zerowatch.agent.plist` for `launchd` registration. |
 | **Mach-O Binary Inspector** | `macos/scanner/macho.py`<br/>`macos/scanner/binary_inspector.py` | Complete | Parses Mach-O 32-bit and 64-bit fat binaries, LC_LOAD_DYLIB load commands, code directory hashes, and Info.plist metadata. |
 | **Software Collector** | `macos/scanner/software_collector.py`<br/>`macos/scanner/package_collector.py` | Complete | Gathers `.app` bundles from `/Applications`, Homebrew packages (`/opt/homebrew` and `/usr/local`), and pkgutil receipt databases. |
 | **Diagnostics & Validation** | `macos/validation/validate_macos.py`<br/>`macos/validation/collect_diagnostics.py` | Complete | Automated test suite validating SIP status, keychain access, hardware collection, and API connectivity. |
