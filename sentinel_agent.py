@@ -324,6 +324,9 @@ MONITOR_INTERVAL = 60     # Reduced from 30 to lower CPU
 RESTART_CHECK_TIME = 14400  # 4 hours in seconds (OTA update & restart check interval)
 OFFLINE_FLUSH_MIN_INTERVAL = 15
 OFFLINE_FLUSH_MAX_INTERVAL = 300
+OFFLINE_QUEUE_MAX_ITEMS = 100
+OFFLINE_QUEUE_MAX_AGE_SECONDS = 7 * 24 * 3600  # 7 days
+INVENTORY_RECONCILE_INTERVAL = 24 * 3600       # 24 hours
 USERNAME_MAX_LENGTH = 20
 ASSETNAME_MAX_LENGTH = 20
 HOSTNAME_MAX_LENGTH = 64
@@ -1218,6 +1221,7 @@ class ZeroWatchClient:
         self.license_reason = None
         self.next_flush_at = 0.0
         self.flush_interval = OFFLINE_FLUSH_MIN_INTERVAL
+        self._queue_overflowed = False
         self.join_state_tampered = False
         self.join_state = self._load_join_state()
         self.auth_failure_count = 0  # Safety latch for transient auth errors
@@ -2239,9 +2243,44 @@ class ZeroWatchClient:
         except Exception as e:
             logging.error(f"Failed to save offline queue: {e}")
 
+    def _prune_offline_queue(self, queue, now_ts=None):
+        """Drop expired queue entries older than OFFLINE_QUEUE_MAX_AGE_SECONDS."""
+        if not queue:
+            return []
+        now_dt = datetime.datetime.fromtimestamp(now_ts if now_ts is not None else time.time())
+        kept = []
+        for item in queue:
+            queued_at_raw = item.get("queued_at")
+            if queued_at_raw:
+                try:
+                    queued_dt = datetime.datetime.fromisoformat(str(queued_at_raw))
+                    if (now_dt - queued_dt).total_seconds() > OFFLINE_QUEUE_MAX_AGE_SECONDS:
+                        self._queue_overflowed = True
+                        continue
+                except Exception:
+                    pass
+            kept.append(item)
+        return kept
+
     def _enqueue_offline(self, method, url, payload):
-        """Adds a request to the offline queue with timestamp."""
-        queue = self._load_queue()
+        """Adds a request to the offline queue with timestamp, coalescing and size cap."""
+        queue = self._prune_offline_queue(self._load_queue())
+        url_str = str(url or "")
+        # A newer full sync supersedes any older queued full or delta syncs.
+        if "/sync/full" in url_str:
+            queue = [
+                q for q in queue
+                if "/sync/full" not in str(q.get("url") or "")
+                and "/sync/delta" not in str(q.get("url") or "")
+            ]
+        # Enforce bounded queue growth.
+        while len(queue) >= OFFLINE_QUEUE_MAX_ITEMS:
+            drop_idx = next(
+                (i for i, q in enumerate(queue) if "/sync/full" not in str(q.get("url") or "")),
+                0,
+            )
+            queue.pop(drop_idx)
+            self._queue_overflowed = True
         queue.append({
             "method": method,
             "url": url,
@@ -2252,7 +2291,7 @@ class ZeroWatchClient:
             "last_error": None,
         })
         self._save_queue(queue)
-        logging.info(f"Offline queued: {method} {url}")
+        logging.info(f"Offline queued: {method} {url} (queue_len={len(queue)})")
 
     def _send_queue_item(self, item):
         method = str(item.get("method") or "POST").upper()
@@ -2283,14 +2322,17 @@ class ZeroWatchClient:
 
     def flush_offline_queue(self, network_available=True):
         """Attempts to send queued requests with backoff. Returns summary dict."""
-        queue = self._load_queue()
+        raw_queue = self._load_queue()
+        now_ts = time.time()
+        queue = self._prune_offline_queue(raw_queue, now_ts=now_ts)
+        if len(queue) != len(raw_queue):
+            self._save_queue(queue)
         if not queue:
             return {"flushed": 0, "pending": 0, "attempted": 0}
 
         if not self.license_active:
             return {"flushed": 0, "pending": len(queue), "attempted": 0}
 
-        now_ts = time.time()
         if not network_available:
             return {"flushed": 0, "pending": len(queue), "attempted": 0}
 
@@ -2406,6 +2448,7 @@ class ZeroWatchClient:
                     "version": d.get("version"),
                     "vendor": d.get("vendor"),
                     "install_date": d.get("install_date"),
+                    "install_location": d.get("install_location", ""),
                     "source": d.get("source"),
                     "category": d.get("category", "software")
                 })
@@ -2563,6 +2606,7 @@ class ZeroWatchClient:
             "added": added_dicts,
             "removed": removed_dicts,
             "inventoryScope": inventory_scope,
+            "inventoryRevision": time.time_ns(),
             "batch_index": batch_index,
             "batch_count": batch_count,
         }
@@ -3544,13 +3588,21 @@ def get_installed_software_registry():
             logging.warning("Non-Windows software collection fallback failed: %s", exc)
             return []
 
+    from common.scanner.normalizer import (
+        extract_install_location,
+        should_filter_registry_entry,
+    )
+
     results = []
     registry_paths = [
         r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
         r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
     ]
 
-    for hive in [winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER]:
+    for scope_name, hive in [
+        ("machine", winreg.HKEY_LOCAL_MACHINE),
+        ("user", winreg.HKEY_CURRENT_USER),
+    ]:
         for path in registry_paths:
             try:
                 key = winreg.OpenKey(hive, path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY)
@@ -3560,19 +3612,49 @@ def get_installed_software_registry():
                         sub = winreg.OpenKey(key, sub_name, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY)
                         name = _reg_val(sub, "DisplayName")
                         if name:
+                            publisher = _reg_val(sub, "Publisher")
+                            system_component = _reg_val(sub, "SystemComponent")
+                            windows_installer = _reg_val(sub, "WindowsInstaller")
+                            parent_key_name = _reg_val(sub, "ParentKeyName")
+                            release_type = _reg_val(sub, "ReleaseType")
+
+                            skip, filter_reason = should_filter_registry_entry(
+                                name=name,
+                                publisher=publisher,
+                                system_component=system_component,
+                                windows_installer=windows_installer,
+                                parent_key_name=parent_key_name,
+                                release_type=release_type,
+                            )
+                            if skip:
+                                logging.debug(
+                                    "[REGISTRY] Filtered internal entry %r (%s)",
+                                    name,
+                                    filter_reason,
+                                )
+                                sub.Close()
+                                continue
+
+                            install_location = extract_install_location(
+                                install_location=_reg_val(sub, "InstallLocation"),
+                                display_icon=_reg_val(sub, "DisplayIcon"),
+                                uninstall_string=_reg_val(sub, "UninstallString"),
+                                quiet_uninstall_string=_reg_val(sub, "QuietUninstallString"),
+                            )
                             install_meta = _parse_registry_install_date(
                                 _reg_val(sub, "InstallDate")
                             )
                             results.append({
                                 "category": "software",
                                 "name": name,
-                                "vendor": _reg_val(sub, "Publisher"),
+                                "vendor": publisher,
                                 "version": _reg_val(sub, "DisplayVersion"),
                                 "install_date": install_meta["iso"],
                                 "install_date_raw": install_meta["raw"],
                                 "install_date_source": install_meta["source"],
                                 "install_date_confidence": install_meta["confidence"],
-                                "install_location": _reg_val(sub, "InstallLocation"),
+                                "install_location": install_location,
+                                "scope": scope_name,
                                 "source": "registry",
                                 "last_seen": _utc_now_iso(),
                                 "change_type": "initial",
@@ -3587,7 +3669,11 @@ def get_installed_software_registry():
     seen = set()
     unique = []
     for app in results:
-        ident = f"{app['name']}::{app['version']}"
+        ident = (
+            f"{app['name'].strip().lower()}::"
+            f"{(app.get('version') or '').strip().lower()}::"
+            f"{app.get('scope', '')}"
+        )
         if ident not in seen:
             seen.add(ident)
             unique.append(app)
@@ -6872,6 +6958,8 @@ def main_agent():
     last_watchdog_check = 0
     last_asset_poll = 0
     last_update_cleanup_check = 0
+    last_reconcile = time.time()
+    reconcile_in_flight = False
     was_offline = False
 
     pin_mismatch_backoff_idx = 0
@@ -7022,6 +7110,40 @@ def main_agent():
                         flush_result.get("flushed", 0),
                     )
                     zw_client.log_event("RECONNECTED", {"flushed_count": flush_result.get("flushed", 0)})
+
+            # Periodic inventory reconciliation (every 24h) or after offline queue overflow
+            if (
+                network_ok
+                and zw_client.jwt
+                and zw_client.license_active
+                and is_inventory_scan_enabled()
+                and not reconcile_in_flight
+                and (
+                    zw_client._queue_overflowed
+                    or (now - last_reconcile) >= INVENTORY_RECONCILE_INTERVAL
+                )
+            ):
+                reconcile_reason = "queue_overflow" if zw_client._queue_overflowed else "periodic_24h"
+                last_reconcile = now
+                zw_client._queue_overflowed = False
+                reconcile_in_flight = True
+
+                def _run_reconcile(reason=reconcile_reason):
+                    nonlocal reconcile_in_flight
+                    try:
+                        if _orchestrator is not None:
+                            sw_full = _orchestrator.run_full_scan(include_filesystem=False)
+                        else:
+                            sw_full = get_installed_software_registry()
+                        hw_full = get_detailed_hardware_profile()
+                        zw_client.sync_complete_inventory(sw_full, hw_full)
+                        logging.info("[RECONCILE] Periodic inventory reconciliation completed (reason=%s, items=%d).", reason, len(sw_full))
+                    except Exception as rec_exc:
+                        logging.warning("[RECONCILE] Periodic reconciliation failed (%s): %s", reason, rec_exc)
+                    finally:
+                        reconcile_in_flight = False
+
+                threading.Thread(target=_run_reconcile, name="inventory-reconcile", daemon=True).start()
             
             # Check if Watchdog is still alive (every 60s) — Windows only
             if sys.platform == "win32" and not skip_watchdog and (now - last_watchdog_check) > 60:

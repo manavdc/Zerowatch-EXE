@@ -339,55 +339,98 @@ class ScanOrchestrator:
     @staticmethod
     def _deduplicate(items: List[SoftwareItem]) -> List[SoftwareItem]:
         """
-        Collapse duplicate items.
+        Collapse duplicate items using Option A (Registry/L0 as primary source
+        of truth, suppressing duplicate top-level L1/L2 product creation).
+
         1. Authoritative system packages (Layer 0 registry/package manager)
-           take precedence. Internal PE binaries located inside a registered
-           package's install_location or sharing its name are collapsed to
-           prevent duplicate entries with sub-component versions.
-        2. When two items share the same dedup key, keep the one with the higher
-           priority source (lower _SOURCE_PRIORITY value).
+           take precedence. Windows Store aliases of Registry-installed apps
+           (e.g. 'MicrosoftEdge Stable' vs 'Microsoft Edge') are collapsed.
+        2. Lower-priority L1/L2 items are correlated against L0 via
+           install_location containment, exact name, or normalized
+           name + vendor + compatible version, and suppressed from creating
+           duplicate top-level products.
+        3. Standalone portable apps, independent updaters, per-user vs.
+           per-machine scopes, and distinct installed versions are preserved.
         """
+        from common.scanner.normalizer import (
+            correlate_item_to_l0,
+            is_unsafe_install_root,
+            normalize_product_name,
+            vendors_compatible,
+        )
+
         system_sources = {
             "registry", "windows_store", "os",
             "deb_package", "rpm_package", "pacman_package", "snap_app", "flatpak_app",
             "app_bundle", "macos_pkg", "homebrew_cask",
         }
-        sys_by_name: Dict[str, SoftwareItem] = {}
-        sys_by_location: Dict[str, SoftwareItem] = {}
+        l0_by_exact_name: Dict[str, List[SoftwareItem]] = {}
+        l0_by_norm_name: Dict[str, List[SoftwareItem]] = {}
+        l0_by_location: List[Tuple[str, SoftwareItem]] = []
+        registry_norm_index: Dict[str, List[SoftwareItem]] = {}
 
         for item in items:
             if not item.is_valid():
                 continue
             src = (item.source or "").lower()
             if src in system_sources:
-                n_key = item.name.strip().lower()
-                if n_key and n_key not in sys_by_name:
-                    sys_by_name[n_key] = item
-                loc = (item.install_location or "").strip().lower().rstrip("\\/")
-                if loc and len(loc) > 3:
-                    sys_by_location[loc] = item
+                exact_k = item.name.strip().lower()
+                l0_by_exact_name.setdefault(exact_k, []).append(item)
+                norm_k = normalize_product_name(item.name)
+                if norm_k:
+                    l0_by_norm_name.setdefault(norm_k, []).append(item)
+                    if src == "registry":
+                        registry_norm_index.setdefault(norm_k, []).append(item)
+                loc = (item.install_location or "").strip().lower().replace("/", "\\").rstrip("\\")
+                if loc and not is_unsafe_install_root(loc):
+                    l0_by_location.append((loc, item))
+
+        # Sort longest paths first so nested install_locations match most specific parent
+        l0_by_location.sort(key=lambda pair: len(pair[0]), reverse=True)
 
         best: Dict[str, SoftwareItem] = {}
         for item in items:
             if not item.is_valid():
                 continue
             src = (item.source or "").lower()
-            n_key = item.name.strip().lower()
-            scan_path = (item.scan_path or "").strip().lower()
 
-            # If item is from a lower-priority binary/filesystem scan:
+            # Collapse Windows Store alias duplicates into authoritative Registry entry
+            if src == "windows_store":
+                norm_k = normalize_product_name(item.name)
+                reg_matches = registry_norm_index.get(norm_k, [])
+                if any(vendors_compatible(r.vendor, item.vendor) for r in reg_matches):
+                    logger.debug(
+                        "[DEDUP] Suppressed windows_store alias %r (v%s) in favor of registry entry",
+                        item.name,
+                        item.version,
+                    )
+                    continue
+
+            # Correlate L1/L2 items against authoritative L0 products
             if src not in system_sources:
-                # Discard if it shares name with an authoritative system package
-                if n_key in sys_by_name:
+                parent, reason = correlate_item_to_l0(
+                    item,
+                    l0_by_exact_name=l0_by_exact_name,
+                    l0_by_norm_name=l0_by_norm_name,
+                    l0_by_location=l0_by_location,
+                )
+                if parent is not None:
+                    logger.debug(
+                        "[DEDUP] Suppressed %s %r (v%s) -> parent=%r (%s)",
+                        src,
+                        item.name,
+                        item.version,
+                        parent.name,
+                        reason,
+                    )
                     continue
-                # Discard if located inside the installation tree of an authoritative system package
-                is_subfile = False
-                for loc in sys_by_location:
-                    if scan_path.startswith(loc + "\\") or scan_path.startswith(loc + "/"):
-                        is_subfile = True
-                        break
-                if is_subfile:
-                    continue
+                logger.debug(
+                    "[DEDUP] Retained standalone %s %r (v%s, path=%r)",
+                    src,
+                    item.name,
+                    item.version,
+                    item.scan_path,
+                )
 
             key = item.dedup_key()
             if key not in best:
@@ -663,6 +706,8 @@ class ScanOrchestrator:
             # Merge the new L0 items into the snapshot, keeping L1/L2 items
             for key, item in new_snapshot_l0.items():
                 self._last_snapshot[key] = item
+            for key in removed_keys:
+                self._last_snapshot.pop(key, None)
 
         return added, removed
 
@@ -818,13 +863,28 @@ class ScanOrchestrator:
         on_delta if any changes exist.  Deduplication priority rules apply:
         higher-priority sources (registry) always win over lower ones (PE).
         """
-        unique_new = self._deduplicate(new_items)
+        l0_sources = {
+            "registry", "windows_store", "driver", "os",
+            "app_bundle", "macos_pkg", "homebrew_formula", "homebrew_cask", "macports",
+            "deb_package", "rpm_package", "pacman_package", "snap_app", "flatpak_app", "kernel_module",
+        }
         added_dicts: List[dict] = []
-        removed_dicts: List[dict] = [d.to_api_dict() for d in removed_items]
+        removed_dicts: List[dict] = []
 
         with self._snapshot_lock:
+            # Include existing L0 items from _last_snapshot so _deduplicate()
+            # can suppress L1/L2 files belonging to known L0 packages.
+            l0_snapshot_items = [
+                v for v in self._last_snapshot.values()
+                if (v.source or "").lower() in l0_sources
+            ]
+            l0_snapshot_keys = {item.dedup_key() for item in l0_snapshot_items}
+            unique_new = self._deduplicate(l0_snapshot_items + list(new_items))
+
             for item in unique_new:
                 key = item.dedup_key()
+                if key in l0_snapshot_keys:
+                    continue
                 existing = self._last_snapshot.get(key)
                 existing_prio = _SOURCE_PRIORITY.get(
                     existing.source if existing else "", _DEFAULT_PRIORITY
@@ -839,16 +899,14 @@ class ScanOrchestrator:
 
             for item in removed_items:
                 key = item.dedup_key()
-                # Only remove from snapshot if it was present as a filesystem
-                # source — registry items are managed by run_registry_delta()
+                # Only remove from snapshot and emit removal if it was present
+                # as a filesystem source — never delete active L0 products.
                 existing = self._last_snapshot.get(key)
-                if existing and existing.source not in (
-                    "registry", "windows_store", "driver", "os"
-                ):
+                if existing and (existing.source or "").lower() not in l0_sources:
                     del self._last_snapshot[key]
-
-        for d in removed_dicts:
-            d["change_type"] = "removed"
+                    api_d = item.to_api_dict()
+                    api_d["change_type"] = "removed"
+                    removed_dicts.append(api_d)
 
         if (added_dicts or removed_dicts) and on_delta:
             on_delta(added_dicts, removed_dicts)

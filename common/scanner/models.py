@@ -12,7 +12,7 @@ sync_delta() consume.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
-from typing import ClassVar, Dict, Optional
+from typing import ClassVar, Dict, List, Optional
 from common.utils.time_ import utc_now_iso
 
 
@@ -76,8 +76,10 @@ class SoftwareItem:
     install_date: Optional[str] = None    # ISO-8601 UTC or None
     install_location: str = ""            # install path if known
 
-    # --- Internal / cache fields (NOT sent to backend) ---
+    # --- Internal / cache / Option-C-ready fields (NOT sent to backend) ---
     scan_path:    str = ""    # Absolute path of the file that produced this item
+    scope:        str = ""    # "" | "machine" | "user" (per-user vs per-machine)
+    components:   List[dict] = field(default_factory=list)  # Reserved for Option C
     change_type:  str = "initial"  # initial | added | removed
     last_seen:    str = field(default_factory=utc_now_iso)
 
@@ -116,6 +118,9 @@ class SoftwareItem:
         eco = self._ecosystem_bucket(self.source)
         n = (self.name or "").strip().lower()
         v = (self.version or "").strip().lower()
+        sc = (self.scope or "").strip().lower()
+        if sc:
+            return f"{eco}::{n}::{v}::{sc}"
         return f"{eco}::{n}::{v}"
 
     def is_valid(self) -> bool:
@@ -139,6 +144,8 @@ class SoftwareItem:
     def to_cache_dict(self) -> dict:
         d = self.to_api_dict()
         d["scan_path"] = self.scan_path
+        if self.scope:
+            d["scope"] = self.scope
         return d
 
     @staticmethod
@@ -152,6 +159,7 @@ class SoftwareItem:
             install_date     = d.get("install_date"),
             install_location = d.get("install_location", ""),
             scan_path        = d.get("scan_path", ""),
+            scope            = d.get("scope", ""),
             change_type      = d.get("change_type", "initial"),
             last_seen        = d.get("last_seen", ""),
         )
@@ -167,6 +175,7 @@ class SoftwareItem:
             install_date     = d.get("install_date"),
             install_location = d.get("install_location", ""),
             scan_path        = "",
+            scope            = d.get("scope", ""),
             change_type      = d.get("change_type", "initial"),
             last_seen        = d.get("last_seen", ""),
         )
