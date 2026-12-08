@@ -263,6 +263,7 @@ class ScanOrchestrator:
         self._last_snapshot: Dict[str, SoftwareItem] = {}
 
         # ── Periodic scan thread state ─────────────────────────────────────
+        self._bg_lock = threading.Lock()
         self._bg_thread: Optional[threading.Thread] = None
         self._bg_stop = threading.Event()
 
@@ -1038,108 +1039,110 @@ class ScanOrchestrator:
             Both lists are API-ready for ZeroWatchClient.sync_delta().
             If None, results are merged into the snapshot silently.
         """
-        if self._bg_thread and self._bg_thread.is_alive():
-            logger.debug("Periodic scan thread already running; skipping.")
-            return
+        with self._bg_lock:
+            if self._bg_thread and self._bg_thread.is_alive():
+                logger.debug("Periodic scan thread already running; skipping.")
+                return
 
-        self._bg_stop.clear()
-        is_cold_start = not bool(self._cache.get_meta("last_fs_scan_at"))
+            self._bg_stop.clear()
+            is_cold_start = not bool(self._cache.get_meta("last_fs_scan_at"))
 
-        def _periodic_worker() -> None:
-            nonlocal is_cold_start
+            def _periodic_worker() -> None:
+                nonlocal is_cold_start
 
-            # On a cold start, scan high-value software locations first so
-            # enrollment is not held up by a full-drive walk. The deep scan
-            # remains scheduled after the configured interval.
-            last_priority_scan = 0.0
-            last_deep_scan = 0.0
+                # On a cold start, scan high-value software locations first so
+                # enrollment is not held up by a full-drive walk. The deep scan
+                # remains scheduled after the configured interval.
+                last_priority_scan = 0.0
+                last_deep_scan = 0.0
 
-            if is_cold_start:
-                logger.info("Cold start detected — running initial deep scan on all drives.")
-            else:
-                logger.info(
-                    "Warm start detected — cache loaded. "
-                    "Priority scan will run in %.0f min.",
-                    self._fs_scan_interval / 60,
-                )
+                if is_cold_start:
+                    logger.info("Cold start detected — running initial deep scan on all drives.")
+                else:
+                    logger.info(
+                        "Warm start detected — cache loaded. "
+                        "Priority scan will run in %.0f min.",
+                        self._fs_scan_interval / 60,
+                    )
 
-            while not self._bg_stop.is_set():
-                now = time.time()
+                while not self._bg_stop.is_set():
+                    now = time.time()
 
-                # A new enrollment must get useful filesystem results before
-                # the expensive all-drive walk.  Keep the cold-start flag set
-                # until that all-drive walk completes; otherwise the priority
-                # pass would incorrectly postpone the deep scan for 24 hours.
-                run_priority = now - last_priority_scan >= self._fs_scan_interval
-                run_deep = (
-                    not run_priority
-                    and (
-                        is_cold_start
-                        or (
-                            self._deep_scan_interval > 0
-                            and now - last_deep_scan >= self._deep_scan_interval
+                    # A new enrollment must get useful filesystem results before
+                    # the expensive all-drive walk.  Keep the cold-start flag set
+                    # until that all-drive walk completes; otherwise the priority
+                    # pass would incorrectly postpone the deep scan for 24 hours.
+                    run_priority = now - last_priority_scan >= self._fs_scan_interval
+                    run_deep = (
+                        not run_priority
+                        and (
+                            is_cold_start
+                            or (
+                                self._deep_scan_interval > 0
+                                and now - last_deep_scan >= self._deep_scan_interval
+                            )
                         )
                     )
-                )
 
-                if run_deep:
-                    try:
-                        logger.info("Starting deep scan (all fixed drives).")
-                        # Deep scan uses walk_drives() instead of walk_specified_dirs()
-                        new_items, removed_items = self._run_full_drive_scan(
-                            stop_event=self._bg_stop,
-                            on_batch=None,
-                        )
-                        self._emit_fs_delta(new_items, removed_items, on_delta)
-                        self._cache.set_meta("last_fs_scan_at", self._utc_now_iso())
-                        last_deep_scan = time.time()
-                        last_priority_scan = last_deep_scan  # Reset priority timer too
-                        is_cold_start = False
-                    except Exception as exc:
-                        logger.error("Deep scan error: %s", exc, exc_info=True)
-
-                elif run_priority:
-                    try:
-                        logger.info("Starting priority scan (high-value paths).")
-                        scan_dirs = get_priority_scan_dirs()
-                        new_items, removed_items = self._run_incremental_scan(
-                            scan_dirs, stop_event=self._bg_stop, label="priority"
-                        )
-                        self._emit_fs_delta(new_items, removed_items, on_delta)
-                        last_priority_scan = time.time()
-                        if is_cold_start:
-                            # This is only the fast first pass.  The cold
-                            # state remains active so the all-drive deep scan
-                            # runs on the next worker iteration.
-                            logger.info(
-                                "Initial priority scan complete; full-drive deep scan is next."
+                    if run_deep:
+                        try:
+                            logger.info("Starting deep scan (all fixed drives).")
+                            # Deep scan uses walk_drives() instead of walk_specified_dirs()
+                            new_items, removed_items = self._run_full_drive_scan(
+                                stop_event=self._bg_stop,
+                                on_batch=None,
                             )
-                    except Exception as exc:
-                        logger.error("Priority scan error: %s", exc, exc_info=True)
+                            self._emit_fs_delta(new_items, removed_items, on_delta)
+                            self._cache.set_meta("last_fs_scan_at", self._utc_now_iso())
+                            last_deep_scan = time.time()
+                            last_priority_scan = last_deep_scan  # Reset priority timer too
+                            is_cold_start = False
+                        except Exception as exc:
+                            logger.error("Deep scan error: %s", exc, exc_info=True)
 
-                # Sleep in short intervals so stop_event is checked promptly
-                self._bg_stop.wait(timeout=60)
+                    elif run_priority:
+                        try:
+                            logger.info("Starting priority scan (high-value paths).")
+                            scan_dirs = get_priority_scan_dirs()
+                            new_items, removed_items = self._run_incremental_scan(
+                                scan_dirs, stop_event=self._bg_stop, label="priority"
+                            )
+                            self._emit_fs_delta(new_items, removed_items, on_delta)
+                            last_priority_scan = time.time()
+                            if is_cold_start:
+                                # This is only the fast first pass.  The cold
+                                # state remains active so the all-drive deep scan
+                                # runs on the next worker iteration.
+                                logger.info(
+                                    "Initial priority scan complete; full-drive deep scan is next."
+                                )
+                        except Exception as exc:
+                            logger.error("Priority scan error: %s", exc, exc_info=True)
 
-        self._bg_thread = threading.Thread(
-            target=_periodic_worker,
-            name="scanner-periodic",
-            daemon=True,
-        )
-        self._bg_thread.start()
-        logger.info(
-            "Periodic scan thread started (priority every %.0fh, deep every %.0fh).",
-            self._fs_scan_interval / 3600,
-            self._deep_scan_interval / 3600,
-        )
+                    # Sleep in short intervals so stop_event is checked promptly
+                    self._bg_stop.wait(timeout=60)
+
+            self._bg_thread = threading.Thread(
+                target=_periodic_worker,
+                name="scanner-periodic",
+                daemon=True,
+            )
+            self._bg_thread.start()
+            logger.info(
+                "Periodic scan thread started (priority every %.0fh, deep every %.0fh).",
+                self._fs_scan_interval / 3600,
+                self._deep_scan_interval / 3600,
+            )
 
     def stop_periodic_scans(self, timeout: float = 10.0) -> None:
         """Signal the background scan thread to stop and wait for it to exit."""
-        if self._bg_thread and self._bg_thread.is_alive():
-            logger.info("Stopping periodic scan thread for re-enrollment reset.")
-            self._bg_stop.set()
-            self._bg_thread.join(timeout=timeout)
-        self._bg_thread = None
-        self._bg_stop.clear()
+        with self._bg_lock:
+            if self._bg_thread and self._bg_thread.is_alive():
+                logger.info("Stopping periodic scan thread for re-enrollment reset.")
+                self._bg_stop.set()
+                self._bg_thread.join(timeout=timeout)
+            self._bg_thread = None
+            self._bg_stop.clear()
 
     def reset_for_reenrollment(self) -> None:
         """Clear cached scan timestamps so next start_periodic_scans() does a cold deep scan."""

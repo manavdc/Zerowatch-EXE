@@ -123,3 +123,77 @@ class TestLinuxInventoryPipeline:
         assert sync_calls[1] == ("complete", 2)
         agent._finish_approval_sync.assert_called_once_with(True)
 
+    def test_load_build_config_prefers_compiled_module(self, monkeypatch):
+        """Frozen Linux builds must pick up compiled agent_build_config version cleanly."""
+        import sys
+        import types
+        import sentinel_agent_linux
+
+        fake_cfg = types.SimpleNamespace(
+            FORCED_BASE_API_URL="https://example.invalid/api",
+            FORCED_AGENT_VERSION="3.0.1",
+        )
+        monkeypatch.setitem(sys.modules, "agent_build_config", fake_cfg)
+        api_url, version = sentinel_agent_linux._load_build_config("1.0.0-linux")
+        assert api_url == "https://example.invalid/api"
+        assert version == "3.0.1"
+
+    def test_warm_restart_skips_initial_scan_when_approval_sync_complete(self, monkeypatch):
+        """Restarting an already-synced Linux agent must reuse cached snapshot instead of full re-sync."""
+        import sentinel_agent_linux
+
+        agent = sentinel_agent_linux.LinuxAgent.__new__(sentinel_agent_linux.LinuxAgent)
+        agent._device_id = "dev-linux-warm-01"
+        agent._shutdown_event = threading.Event()
+        agent._stop_event = threading.Event()
+        agent._approval_sync_lock = threading.Lock()
+        agent._session = MagicMock()
+        agent._session._jwt = "valid-jwt"
+        agent._orchestrator = MagicMock()
+        agent._register_or_authenticate = MagicMock(return_value=True)
+        agent._heartbeat = MagicMock(return_value=True)
+        agent._approval_sync_complete = MagicMock(return_value=True)
+        agent._initial_scan_and_sync = MagicMock()
+        agent._on_fs_delta = MagicMock()
+
+        def stop_soon(*args, **kwargs):
+            agent._shutdown_event.set()
+            return None
+
+        monkeypatch.setattr(sentinel_agent_linux, "start_daemon_ota_monitor", stop_soon)
+        exit_code = agent.run()
+
+        assert exit_code == 0
+        agent._orchestrator.load_snapshot_from_cache.assert_called_once()
+        agent._initial_scan_and_sync.assert_not_called()
+        agent._orchestrator.start_periodic_scans.assert_called_once()
+
+    def test_start_periodic_scans_thread_safe_single_worker(self, tmp_path):
+        """Concurrent start_periodic_scans calls must create only one background worker thread."""
+        from scanner.orchestrator import ScanOrchestrator
+
+        orch = ScanOrchestrator(base_dir=str(tmp_path))
+        orch._cache.set_meta("last_fs_scan_at", "2026-12-08T00:00:00Z")
+        try:
+            barrier = threading.Barrier(2)
+            threads_seen = []
+
+            def caller():
+                barrier.wait()
+                orch.start_periodic_scans(on_delta=None)
+                threads_seen.append(orch._bg_thread)
+
+            t1 = threading.Thread(target=caller)
+            t2 = threading.Thread(target=caller)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+            assert threads_seen[0] is not None
+            assert threads_seen[0] is threads_seen[1]
+        finally:
+            orch.stop_periodic_scans(timeout=5)
+            orch.close()
+
+

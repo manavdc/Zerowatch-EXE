@@ -212,7 +212,7 @@ echo.
 echo [4/5] Compiling sentinel_agent.py
 echo       This will utilize all available CPU cores (%NUMBER_OF_PROCESSORS% threads)
 echo.
-set "PACKAGE_FLAGS=--include-package=common --include-package=scanner --include-package=platforms --include-package=windows --nofollow-import-to=linux --nofollow-import-to=macos"
+set "PACKAGE_FLAGS=--include-package=common --include-package=scanner --include-package=platforms --include-package=windows --include-module=agent_build_config --nofollow-import-to=linux --nofollow-import-to=macos"
 set "DATA_FLAGS=--include-data-dir=resources=resources"
 rem Keep local builds reliable on developer machines with limited RAM.
 rem Onefile Zstandard packing can require several additional GB at the end

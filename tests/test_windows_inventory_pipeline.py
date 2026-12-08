@@ -640,6 +640,55 @@ class TestWindowsInventoryPipeline:
         finally:
             orch.close()
 
+    def test_sync_full_clears_queued_sync_requests_and_overflow_flag(self, tmp_path):
+        """Successful sync_full (including chunk 1/N) must clear stale queued syncs and _queue_overflowed."""
+        from unittest.mock import MagicMock
+        from sentinel_agent import ZeroWatchClient
+
+        client = ZeroWatchClient(str(tmp_path), "dev-win-q", "host-win")
+        client.jwt = "fake-jwt"
+        client.license_active = True
+        client._queue_overflowed = True
+        stored_queue = [
+            {"method": "POST", "url": "https://example/api/agent/sync/delta", "payload": {"i": 1}},
+            {"method": "POST", "url": "https://example/api/agent/event", "payload": {"ev": "keep"}},
+        ]
+        client._load_queue = lambda: list(stored_queue)
+        client._save_queue = lambda q: stored_queue.__setitem__(slice(None), q)
+
+        client.session = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        client.session.post.return_value = mock_resp
+        client._auth_headers = MagicMock(return_value={"Authorization": "Bearer test"})
+        client._parse_server_payload = MagicMock(return_value={"success": True})
+        client._handle_unlinked_response = MagicMock(return_value=False)
+        client._is_acknowledged_response = MagicMock(return_value=True)
+
+        ok = client.sync_full([{"name": "Chrome", "version": "1.0"}], hardware_info={"cpu": "x64"}, batch_index=1, batch_count=3)
+
+        assert ok is True
+        assert client._queue_overflowed is False
+        assert len(stored_queue) == 1
+        assert stored_queue[0]["url"].endswith("/agent/event")
+
+    def test_hardware_comparable_profile_strips_captured_at(self):
+        """Hardware hashing/diffing must ignore volatile captured_at timestamps."""
+        import hashlib, json
+        from sentinel_agent import _comparable_hardware_profile
+
+        hw1 = {"cpu": "Intel i7", "ram_gb": 16, "captured_at": "2026-12-08T10:00:00"}
+        hw2 = {"cpu": "Intel i7", "ram_gb": 16, "captured_at": "2026-12-08T10:15:00"}
+        hw3 = {"cpu": "Intel i7", "ram_gb": 32, "captured_at": "2026-12-08T10:30:00"}
+
+        h1 = hashlib.sha256(json.dumps(_comparable_hardware_profile(hw1), sort_keys=True).encode()).hexdigest()
+        h2 = hashlib.sha256(json.dumps(_comparable_hardware_profile(hw2), sort_keys=True).encode()).hexdigest()
+        h3 = hashlib.sha256(json.dumps(_comparable_hardware_profile(hw3), sort_keys=True).encode()).hexdigest()
+
+        assert h1 == h2
+        assert h1 != h3
+
+
 
 
 

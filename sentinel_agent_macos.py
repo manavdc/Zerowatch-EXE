@@ -82,16 +82,30 @@ RESTART_CHECK_TIME = 14400  # 4 hours in seconds (OTA update & restart check int
 RECONNECT_DELAY    = 10    # seconds before reconnect attempt
 HEALTH_MARKER      = "/Library/Application Support/ZeroWatch/state/agent_heartbeat"
 
-# Build-time server URL injection (written by run_agent.sh)
-_BUILD_CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_build_config.py")
-if os.path.exists(_BUILD_CFG_PATH):
-    _cfg_ns: dict = {}
-    with open(_BUILD_CFG_PATH, "r", encoding="utf-8") as _f:
-        exec(compile(_f.read(), _BUILD_CFG_PATH, "exec"), _cfg_ns)
-    BASE_API_URL: str = _cfg_ns.get("FORCED_BASE_API_URL", "")
-    AGENT_VERSION: str = _cfg_ns.get("FORCED_AGENT_VERSION", AGENT_VERSION)
-else:
-    BASE_API_URL = os.environ.get("ZEROWATCH_API_URL", "https://zerowatch.deepcytes.io/api")
+# Build-time server URL injection (compiled module first, adjacent file fallback)
+def _load_build_config(default_version: str) -> tuple[str, str]:
+    """Load build-time API URL and version from compiled module or adjacent file."""
+    default_url = os.environ.get("ZEROWATCH_API_URL", "https://zerowatch.deepcytes.io/api")
+    try:
+        import agent_build_config as _build_cfg
+        return (
+            getattr(_build_cfg, "FORCED_BASE_API_URL", "") or default_url,
+            getattr(_build_cfg, "FORCED_AGENT_VERSION", default_version) or default_version,
+        )
+    except ImportError:
+        pass
+    cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_build_config.py")
+    if os.path.exists(cfg_path):
+        _cfg_ns: dict = {}
+        with open(cfg_path, "r", encoding="utf-8") as _f:
+            exec(compile(_f.read(), cfg_path, "exec"), _cfg_ns)
+        return (
+            _cfg_ns.get("FORCED_BASE_API_URL", "") or default_url,
+            _cfg_ns.get("FORCED_AGENT_VERSION", default_version) or default_version,
+        )
+    return default_url, default_version
+
+BASE_API_URL, AGENT_VERSION = _load_build_config(AGENT_VERSION)
 
 # ── SPKI pins (identical to Windows and Linux agents) ─────────────────────────
 SPKI_PINS = {
@@ -1635,31 +1649,47 @@ class MacOSAgent:
         )
         monitor.start()
 
-        # Approval-sync idempotency check
-        approval_sync_claimed = self._claim_approval_sync()
-        if approval_sync_claimed:
+        if self._approval_sync_complete():
             logger.info(
-                "[ENROLLMENT] Approval claimed by macOS daemon; "
-                "starting complete inventory sync (device_id=%s).",
-                getattr(self, "_device_id", "unknown"),
+                "[STARTUP_SCAN] Warm restart detected (approval sync already completed); "
+                "loading cached inventory snapshot and skipping full re-sync."
             )
-
-        # Initial complete inventory scan is owned by the daemon and runs
-        # independently of any GUI process.
-        self._initial_scan_and_sync(approval_sync_claimed=approval_sync_claimed)
-
-        # The production method sets this in its finally block.  Keep the
-        # guard tolerant of an injected/legacy implementation that performs
-        # the scan synchronously but has no event bookkeeping.
-        if not self._initial_scan_done.is_set():
+            try:
+                self._orchestrator.load_snapshot_from_cache()
+            except Exception as cache_exc:
+                logger.warning("Failed to load cached inventory snapshot: %s", cache_exc)
+            if not hasattr(self, "_initial_scan_done") or self._initial_scan_done is None:
+                self._initial_scan_done = threading.Event()
             self._initial_scan_done.set()
+            if not hasattr(self, "_deep_scan_done") or self._deep_scan_done is None:
+                self._deep_scan_done = threading.Event()
+            self._deep_scan_done.set()
+        else:
+            # Approval-sync idempotency check
+            approval_sync_claimed = self._claim_approval_sync()
+            if approval_sync_claimed:
+                logger.info(
+                    "[ENROLLMENT] Approval claimed by macOS daemon; "
+                    "starting complete inventory sync (device_id=%s).",
+                    getattr(self, "_device_id", "unknown"),
+                )
 
-        # Keep the periodic scanner off the shared cache until the initial
-        # deep scan and its follow-up upload have completed.
-        self._initial_scan_done.wait()
-        deep_scan_done = getattr(self, "_deep_scan_done", None)
-        if deep_scan_done is not None:
-            deep_scan_done.wait()
+            # Initial complete inventory scan is owned by the daemon and runs
+            # independently of any GUI process.
+            self._initial_scan_and_sync(approval_sync_claimed=approval_sync_claimed)
+
+            # The production method sets this in its finally block.  Keep the
+            # guard tolerant of an injected/legacy implementation that performs
+            # the scan synchronously but has no event bookkeeping.
+            if not self._initial_scan_done.is_set():
+                self._initial_scan_done.set()
+
+            # Keep the periodic scanner off the shared cache until the initial
+            # deep scan and its follow-up upload have completed.
+            self._initial_scan_done.wait()
+            deep_scan_done = getattr(self, "_deep_scan_done", None)
+            if deep_scan_done is not None:
+                deep_scan_done.wait()
 
         # Start periodic filesystem scans (priority + deep) so macOS does a
         # true folder/file deep scan instead of only hardware/software inventory.
@@ -1692,14 +1722,6 @@ class MacOSAgent:
         monitor.join(timeout=10)
         if ota_monitor is not None:
             ota_monitor.stop()
-
-        # Clean up the build-time config file (written by run_agent.sh)
-        try:
-            cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_build_config.py")
-            if os.path.exists(cfg_path):
-                os.remove(cfg_path)
-        except Exception:
-            pass
 
         logger.info("ZeroWatch macOS Agent stopped cleanly.")
         return 0

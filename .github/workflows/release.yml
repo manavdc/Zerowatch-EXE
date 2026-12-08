@@ -108,6 +108,7 @@ jobs:
             --include-package=platforms ^
             --include-package=scanner ^
             --include-module=cert_pinning ^
+            --include-module=agent_build_config ^
             --include-data-dir=resources=resources ^
             --windows-icon-from-ico=resources\favicon.ico ^
             --assume-yes-for-downloads ^
@@ -207,6 +208,7 @@ jobs:
             --include-package=platforms \
             --include-package=scanner \
             --include-module=cert_pinning \
+            --include-module=agent_build_config \
             --include-module=sentinel_agent_linux \
             --linux-icon=resources/favicon.png \
             --include-data-dir=resources=resources \
@@ -305,6 +307,7 @@ jobs:
             --include-package=platforms \
             --include-package=scanner \
             --include-module=cert_pinning \
+            --include-module=agent_build_config \
             --include-module=sentinel_agent_macos \
             --macos-app-icon=resources/favicon.png \
             --include-data-dir=resources=resources \

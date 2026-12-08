@@ -2293,13 +2293,31 @@ class ZeroWatchClient:
         self._save_queue(queue)
         logging.info(f"Offline queued: {method} {url} (queue_len={len(queue)})")
 
+    def _clear_queued_sync_requests(self):
+        """Remove superseded sync payloads after an authoritative full sync succeeds."""
+        self._queue_overflowed = False
+        if not hasattr(self, "queue_file"):
+            return
+        queue = self._load_queue()
+        if not queue:
+            return
+        filtered = [
+            q for q in queue
+            if "/sync/full" not in str(q.get("url") or "")
+            and "/sync/delta" not in str(q.get("url") or "")
+        ]
+        if len(filtered) != len(queue):
+            removed = len(queue) - len(filtered)
+            self._save_queue(filtered)
+            logging.info(f"Cleared {removed} stale queued sync request(s) after successful full sync.")
+
     def _send_queue_item(self, item):
         method = str(item.get("method") or "POST").upper()
         url = item.get("url")
         payload = item.get("payload")
 
         if method == "POST":
-            resp = self.session.post(url, headers=self._auth_headers(), json=payload, timeout=15)
+            resp = self.session.post(url, headers=self._auth_headers(), json=payload, timeout=60)
         elif method == "GET":
             resp = self.session.get(url, headers=self._auth_headers(), timeout=10)
         elif method == "DELETE":
@@ -2462,6 +2480,7 @@ class ZeroWatchClient:
                 return False
             logging.info(f"Full sync response: {resp.status_code}")
             if self._is_acknowledged_response(resp):
+                self._clear_queued_sync_requests()
                 return True
             # A deep inventory can exceed a reverse proxy/body-parser limit.
             # Do not enqueue a permanently oversized request; the caller can
@@ -2619,7 +2638,7 @@ class ZeroWatchClient:
             if hardware_snapshot and isinstance(hardware_snapshot, dict):
                 payload["hardware_snapshot"] = hardware_snapshot
 
-            resp = self.session.post(f"{AGENT_API_URL}/sync/delta", headers=self._auth_headers(), json=payload, timeout=20)
+            resp = self.session.post(f"{AGENT_API_URL}/sync/delta", headers=self._auth_headers(), json=payload, timeout=60)
             self.last_server_status = resp.status_code
             data = self._parse_server_payload(resp)
             if self._handle_unlinked_response(resp, data):
@@ -2784,6 +2803,7 @@ class ZeroWatchClient:
             if self._handle_unlinked_response(resp, data):
                 return False
             if self._is_acknowledged_response(resp):
+                self._clear_queued_sync_requests()
                 return True
             if not self.license_active:
                 return False
@@ -4442,6 +4462,13 @@ def set_auto_start_enabled(enabled):
 # MODULE 6: WATCHER — Change Detection (Safe Registry Polling)
 # ============================================================================
 
+def _comparable_hardware_profile(hw):
+    """Strip volatile capture timestamp before hashing or diffing hardware."""
+    if not isinstance(hw, dict):
+        return {}
+    return {k: v for k, v in hw.items() if k != "captured_at"}
+
+
 def monitor_system_changes(base_dir, fingerprint, zw_client, orchestrator=None):
     """
     Background thread that polls every MONITOR_INTERVAL seconds.
@@ -4469,7 +4496,7 @@ def monitor_system_changes(base_dir, fingerprint, zw_client, orchestrator=None):
     # ── Hardware snapshot (shared by both paths) ───────────────────────────
     last_hardware_profile = get_detailed_hardware_profile()
     last_hardware_hash = hashlib.sha256(
-        json.dumps(last_hardware_profile, sort_keys=True, default=str).encode("utf-8")
+        json.dumps(_comparable_hardware_profile(last_hardware_profile), sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()
     # Hardware changes at most when hardware is physically swapped —
     # checking every 60s was wasteful.  15 minutes is more than sufficient.
@@ -4517,12 +4544,12 @@ def monitor_system_changes(base_dir, fingerprint, zw_client, orchestrator=None):
                 last_hw_check_time = now
                 current_hardware_profile = get_detailed_hardware_profile()
                 current_hardware_hash = hashlib.sha256(
-                    json.dumps(current_hardware_profile, sort_keys=True, default=str).encode("utf-8")
+                    json.dumps(_comparable_hardware_profile(current_hardware_profile), sort_keys=True, default=str).encode("utf-8")
                 ).hexdigest()
 
                 if current_hardware_hash != last_hardware_hash:
-                    old_flat = flatten_hardware_profile(last_hardware_profile)
-                    new_flat = flatten_hardware_profile(current_hardware_profile)
+                    old_flat = flatten_hardware_profile(_comparable_hardware_profile(last_hardware_profile))
+                    new_flat = flatten_hardware_profile(_comparable_hardware_profile(current_hardware_profile))
 
                     for key, value in new_flat.items():
                         if old_flat.get(key) != value:

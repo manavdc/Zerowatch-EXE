@@ -68,16 +68,30 @@ MONITOR_INTERVAL   = 120       # seconds between delta scan checks
 RESTART_CHECK_TIME = 14400  # 4 hours in seconds (OTA update & restart check interval)
 RECONNECT_DELAY    = 10        # seconds before reconnect attempt
 
-# Build-time server URL injection (written by run_agent.sh)
-_BUILD_CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_build_config.py")
-if os.path.exists(_BUILD_CFG_PATH):
-    _cfg_ns: dict = {}
-    with open(_BUILD_CFG_PATH, "r", encoding="utf-8") as _f:
-        exec(compile(_f.read(), _BUILD_CFG_PATH, "exec"), _cfg_ns)
-    BASE_API_URL: str = _cfg_ns.get("FORCED_BASE_API_URL", "")
-    AGENT_VERSION: str = _cfg_ns.get("FORCED_AGENT_VERSION", AGENT_VERSION)
-else:
-    BASE_API_URL = os.environ.get("ZEROWATCH_API_URL", "https://zerowatch.deepcytes.io/api")
+# Build-time server URL injection (compiled module first, adjacent file fallback)
+def _load_build_config(default_version: str) -> tuple[str, str]:
+    """Load build-time API URL and version from compiled module or adjacent file."""
+    default_url = os.environ.get("ZEROWATCH_API_URL", "https://zerowatch.deepcytes.io/api")
+    try:
+        import agent_build_config as _build_cfg
+        return (
+            getattr(_build_cfg, "FORCED_BASE_API_URL", "") or default_url,
+            getattr(_build_cfg, "FORCED_AGENT_VERSION", default_version) or default_version,
+        )
+    except ImportError:
+        pass
+    cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_build_config.py")
+    if os.path.exists(cfg_path):
+        _cfg_ns: dict = {}
+        with open(cfg_path, "r", encoding="utf-8") as _f:
+            exec(compile(_f.read(), cfg_path, "exec"), _cfg_ns)
+        return (
+            _cfg_ns.get("FORCED_BASE_API_URL", "") or default_url,
+            _cfg_ns.get("FORCED_AGENT_VERSION", default_version) or default_version,
+        )
+    return default_url, default_version
+
+BASE_API_URL, AGENT_VERSION = _load_build_config(AGENT_VERSION)
 
 # Automatically resolve WSL localhost loopback gateway to Windows host
 if "localhost" in BASE_API_URL or "127.0.0.1" in BASE_API_URL:
@@ -663,9 +677,10 @@ class LinuxAgent:
             state = self._session.load_join_state()
             if not isinstance(state, dict) or str(state.get("status") or "").lower() != "approved":
                 return
-            self._session.save_join_state({
-                "approvalSyncStatus": "complete" if success else "failed",
-            })
+            updates = {"approvalSyncStatus": "complete" if success else "failed"}
+            if not state.get("approvalSyncRequestId"):
+                updates["approvalSyncRequestId"] = state.get("requestId") or "approved"
+            self._session.save_join_state(updates)
 
     def _register_or_authenticate(self) -> bool:
         """Join the device or authenticate with saved JWT."""
@@ -843,6 +858,10 @@ class LinuxAgent:
                     status = data.get("status")
                     if status == "approved" and data.get("jwt"):
                         self._session.save_jwt(data.get("jwt"))
+                        fresh_state = self._session.load_join_state() or {}
+                        fresh_state["status"] = "approved"
+                        fresh_state["requestId"] = data.get("requestId") or fresh_state.get("requestId") or "approved"
+                        self._session.save_join_state(fresh_state)
                         logger.info(
                             "[APPROVAL_DETECTED] Agent joined and approved immediately (device_id=%s).",
                             self._device_id,
@@ -936,6 +955,10 @@ class LinuxAgent:
                     token = data.get("jwt")
                     if token:
                         self._session.save_jwt(token)
+                        fresh_state = self._session.load_join_state() or {}
+                        fresh_state["status"] = "approved"
+                        fresh_state["requestId"] = data.get("requestId") or fresh_state.get("requestId") or "approved"
+                        self._session.save_join_state(fresh_state)
                         logger.info(
                             "[APPROVAL_DETECTED] Agent enrolled and linked (device_id=%s).",
                             self._device_id,
@@ -1189,9 +1212,10 @@ class LinuxAgent:
                         "[STARTUP_SCAN] Complete inventory synced: %d items in %.1fs (device_id=%s, success=%s).",
                         len(startup_items), time.perf_counter() - started, self._device_id, sync_ok,
                     )
-                    if approval_sync_claimed:
+                    if approval_sync_claimed or sync_ok:
                         self._finish_approval_sync(sync_ok)
-                        logger.info("[FULL_SYNC_COMPLETED] device_id=%s", self._device_id)
+                        if sync_ok:
+                            logger.info("[FULL_SYNC_COMPLETED] device_id=%s", self._device_id)
             except Exception as exc:
                 logger.error(
                     "[STARTUP_SCAN] Background deep scan error (device_id=%s): %s",
@@ -1201,12 +1225,6 @@ class LinuxAgent:
                     self._finish_approval_sync(False)
             finally:
                 self._initial_scan_done.set()
-                if self._session._jwt and not self._shutdown_event.is_set():
-                    try:
-                        self._orchestrator.start_periodic_scans(on_delta=self._on_fs_delta)
-                        logger.info("Periodic filesystem scans started after initial deep scan.")
-                    except Exception as p_exc:
-                        logger.warning("Failed to start periodic filesystem scans: %s", p_exc)
 
         scan_thread = threading.Thread(
             target=_run_deep_startup, daemon=True, name="initial-startup-scan",
@@ -1286,21 +1304,41 @@ class LinuxAgent:
         monitor.start()
         logger.info("Heartbeat monitor started (interval=%ds).", HEARTBEAT_INTERVAL)
 
-        # Approval-sync idempotency check
-        approval_sync_claimed = self._claim_approval_sync()
-        if approval_sync_claimed:
+        if self._approval_sync_complete():
             logger.info(
-                "[ENROLLMENT] Approval claimed by Linux daemon; "
-                "starting complete inventory sync (device_id=%s).",
-                self._device_id,
+                "[STARTUP_SCAN] Warm restart detected (approval sync already completed); "
+                "loading cached inventory snapshot and skipping full re-sync."
             )
+            try:
+                self._orchestrator.load_snapshot_from_cache()
+            except Exception as cache_exc:
+                logger.warning("Failed to load cached inventory snapshot: %s", cache_exc)
+            if not hasattr(self, "_initial_scan_done"):
+                self._initial_scan_done = threading.Event()
+            self._initial_scan_done.set()
+        else:
+            state = self._session.load_join_state()
+            if not isinstance(state, dict) or str(state.get("status") or "").lower() != "approved":
+                self._session.save_join_state({
+                    "status": "approved",
+                    "requestId": (state or {}).get("requestId") or "approved",
+                })
 
-        # Initial startup scan (L0 + priority L1/L2 within 60s)
-        self._initial_scan_and_sync(approval_sync_claimed=approval_sync_claimed)
+            # Approval-sync idempotency check
+            approval_sync_claimed = self._claim_approval_sync()
+            if approval_sync_claimed:
+                logger.info(
+                    "[ENROLLMENT] Approval claimed by Linux daemon; "
+                    "starting complete inventory sync (device_id=%s).",
+                    self._device_id,
+                )
 
-        # The initial scan may continue after the fast fallback. Do not start
-        # another worker against the shared SQLite cache until it completes.
-        self._initial_scan_done.wait()
+            # Initial startup scan (L0 + priority L1/L2 within 60s)
+            self._initial_scan_and_sync(approval_sync_claimed=approval_sync_claimed)
+
+            # The initial scan may continue after the fast fallback. Do not start
+            # another worker against the shared SQLite cache until it completes.
+            self._initial_scan_done.wait()
 
         # Start background L1/L2 filesystem scans (4h priority / 24h deep)
         self._orchestrator.start_periodic_scans(on_delta=self._on_fs_delta)
@@ -1332,14 +1370,6 @@ class LinuxAgent:
         monitor.join(timeout=10)
         if ota_monitor is not None:
             ota_monitor.stop()
-
-        # Cleanup build-time config
-        try:
-            cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_build_config.py")
-            if os.path.exists(cfg_path):
-                os.remove(cfg_path)
-        except Exception:
-            pass
 
         logger.info("ZeroWatch Linux Agent stopped cleanly")
         return 0
